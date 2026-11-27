@@ -7,6 +7,7 @@ use std::{
     path::Path,
 };
 use zip::ZipArchive;
+use crate::progress::{self, Reporter};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -27,14 +28,11 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn skip(reader: &mut impl Read, len: u64) -> io::Result<()> {
-    if io::copy(&mut reader.take(len), &mut io::sink())? != len {
-        return Err(invalid("Unexpected end of archive"));
-    }
-    Ok(())
+fn skip(reader: &mut impl Read, len: u64, label: &str, progress: &mut Reporter<'_>) -> io::Result<()> {
+    progress::copy(reader, &mut io::sink(), len, label, progress)
 }
 
-fn index(mut input: impl Read, size: u64) -> Result<([u8; 24], Vec<u8>, Vec<Entry>)> {
+fn index(mut input: impl Read, size: u64, label: &str, progress: &mut Reporter<'_>) -> Result<([u8; 24], Vec<u8>, Vec<Entry>)> {
     let mut header = [0u8; 24];
     input.read_exact(&mut header)?;
     if &header[..4] != b"NXPK" {
@@ -46,7 +44,8 @@ fn index(mut input: impl Read, size: u64) -> Result<([u8; 24], Vec<u8>, Vec<Entr
     if count > 2_000_000 || offset < 24 || offset + bytes != size {
         return Err(invalid("Unsupported index layout (expected 28-byte records at EOF)").into());
     }
-    skip(&mut input, offset - 24)?;
+    skip(&mut input, offset - 24, label, progress)?;
+    progress(&format!("{label} — чтение индекса"), 0, 0);
     let mut data = vec![0; bytes as usize];
     input.read_exact(&mut data)?;
     let mut entries = Vec::with_capacity(count as usize);
@@ -113,7 +112,8 @@ fn variants(path: &str) -> Vec<(String, String)> {
     ]
 }
 
-pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path) -> Result<String> {
+pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    progress("Поиск путей английских таблиц в resdb", 0, 0);
     let paths = english_paths(db);
     let mut report = String::new();
     writeln!(report, "HPMA localization index probe\nEnglish table paths: {}", paths.len())?;
@@ -137,11 +137,13 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path) -> Result<St
     let mut matches = 0usize;
     let mut parsed = 0usize;
     for (n, name) in names.iter().enumerate() {
+        let label = format!("Архив {}/{}: {name}", n + 1, names.len());
+        progress(&label, 0, 0);
         writeln!(report, "\n=== {name} ===")?;
         let result = {
             let file = zip.by_name(name)?;
             let size = file.size();
-            index(file, size)
+            index(file, size, &label, progress)
         };
         let (header, data, entries) = match result {
             Ok(value) => value,
@@ -157,7 +159,8 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path) -> Result<St
         writeln!(report, "Index file: index_{n:02}.bin (24-byte header + 28-byte records)\nEntries: {}", entries.len())?;
         let mut flags = BTreeMap::<u32, usize>::new();
         let mut candidates = Vec::new();
-        for entry in &entries {
+        for (i, entry) in entries.iter().enumerate() {
+            if i % 1024 == 0 { progress(&format!("{label} — поиск совпадений"), i as u64, entries.len() as u64); }
             *flags.entry(entry.flags).or_default() += 1;
             if let Some(labels) = guesses.get(&entry.id) {
                 for label in labels {
@@ -183,12 +186,11 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path) -> Result<St
                     writeln!(report, "Candidate {i} skipped (overlap or extraction budget)")?;
                     continue;
                 }
-                skip(&mut input, offset - position)?;
+                let operation = format!("{label} — ресурс {}/{} ({:08X})", i + 1, candidates.len(), entry.id);
+                skip(&mut input, offset - position, &format!("{operation} — переход к данным"), progress)?;
                 let filename = format!("candidate_{n:02}_{i:03}_{:08X}.bin", entry.id);
                 let mut out = File::create(folder.join(&filename))?;
-                if io::copy(&mut (&mut input).take(length), &mut out)? != length {
-                    return Err(invalid("Candidate truncated").into());
-                }
+                progress::copy(&mut input, &mut out, length, &operation, progress)?;
                 position = offset + length;
                 remaining -= length;
                 writeln!(report, "Raw candidate: {filename}")?;
@@ -196,6 +198,7 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path) -> Result<St
         }
         fs::write(folder.join("localization_report.txt"), &report)?;
     }
+    progress("Сохранение отчёта локализации", 0, 0);
     writeln!(report, "\nParsed archives: {parsed}/{}\nCandidate entries (unverified): {matches}", names.len())?;
     fs::write(folder.join("localization_report.txt"), report)?;
     Ok(format!("Архивов прочитано: {parsed}/{}. Кандидатов: {matches}.", names.len()))
@@ -221,10 +224,10 @@ mod tests {
         for value in [123u32, 24, 3, 3, 0, 0, 0] {
             data.extend(value.to_le_bytes());
         }
-        let (_, _, entries) = index(data.as_slice(), data.len() as u64).unwrap();
+        let (_, _, entries) = index(data.as_slice(), data.len() as u64, "test", &mut |_, _, _| {}).unwrap();
         assert_eq!(entries[0].id, 123);
         assert_eq!(entries[0].offset, 24);
-        assert!(index(data.as_slice(), 0).is_err());
+        assert!(index(data.as_slice(), 0, "test", &mut |_, _, _| {}).is_err());
     }
 
     #[test]

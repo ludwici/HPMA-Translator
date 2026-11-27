@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use zip::ZipArchive;
+use crate::progress::{self, Reporter};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const CONFIGS: &[&str] = &["assets/config.json", "assets/neox.xml", "assets/filelist.txt", "assets/res/resdb"];
@@ -42,7 +43,8 @@ fn is_candidate(name: &str) -> bool {
     ) || name == "lib/arm64-v8a/libclient.so"
 }
 
-pub fn scan(path: &Path) -> Result<String> {
+pub fn scan(path: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    progress("Открытие APK", 0, 0);
     let mut zip = archive(path)?;
     let mut report = String::new();
     let mut entries = Vec::new();
@@ -50,7 +52,9 @@ pub fn scan(path: &Path) -> Result<String> {
     let mut dirs: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut total = 0u64;
     writeln!(report, "HPMA APK REPORT\nAPK: {}\nAPK size: {} bytes", path.display(), fs::metadata(path)?.len())?;
+    let entry_count = zip.len() as u64;
     for i in 0..zip.len() {
+        if i % 32 == 0 { progress("Чтение списка файлов APK", i as u64, entry_count); }
         let file = zip.by_index(i)?;
         if file.is_dir() {
             continue;
@@ -69,6 +73,7 @@ pub fn scan(path: &Path) -> Result<String> {
         }
         entries.push((name, size, i));
     }
+    progress("Формирование статистики APK", entry_count, entry_count);
     writeln!(report, "Files: {}\nUncompressed bytes: {total}\n\n=== EXTENSIONS ===", entries.len())?;
     let mut types: Vec<_> = types.into_iter().collect();
     types.sort_by_key(|(_, (_, size))| std::cmp::Reverse(*size));
@@ -89,7 +94,9 @@ pub fn scan(path: &Path) -> Result<String> {
         writeln!(report, "{size}\t{name}")?;
     }
     writeln!(report, "\n=== NPK HEADERS ===")?;
-    for (name, _, index) in entries.iter().filter(|(name, _, _)| matches!(extension(name).as_str(), "npk" | "nxpk")) {
+    let archives: Vec<_> = entries.iter().filter(|(name, _, _)| matches!(extension(name).as_str(), "npk" | "nxpk")).collect();
+    for (i, (name, _, index)) in archives.iter().copied().enumerate() {
+        progress(&format!("Заголовок NPK {}/{}: {name}", i + 1, archives.len()), i as u64, archives.len() as u64);
         let mut data = Vec::new();
         match zip.by_index(*index).map_err(io::Error::other).and_then(|f| f.take(128).read_to_end(&mut data)) {
             Ok(_) => writeln!(report, "{name}\t{}", data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))?,
@@ -97,7 +104,9 @@ pub fn scan(path: &Path) -> Result<String> {
         }
     }
     writeln!(report, "\n=== FONT CYRILLIC COVERAGE ===")?;
-    for (name, _, index) in entries.iter().filter(|(name, _, _)| is_font(name)) {
+    let fonts: Vec<_> = entries.iter().filter(|(name, _, _)| is_font(name)).collect();
+    for (i, (name, _, index)) in fonts.iter().copied().enumerate() {
+        progress(&format!("Проверка шрифта {}/{}: {name}", i + 1, fonts.len()), i as u64, fonts.len() as u64);
         match zip.by_index(*index).map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) }).and_then(|file| read_limited(file, 64 * 1024 * 1024)) {
             Ok(data) => match ttf_parser::Face::parse(&data, 0) {
                 Ok(face) => {
@@ -111,6 +120,7 @@ pub fn scan(path: &Path) -> Result<String> {
     }
     writeln!(report, "\n=== CONFIG FILES ===")?;
     for name in CONFIGS.iter().filter(|&&name| name != "assets/res/resdb") {
+        progress(&format!("Чтение конфигурации: {name}"), 0, 0);
         if let Ok(file) = zip.by_name(name) {
             match read_limited(file, 1024 * 1024) {
                 Ok(data) => writeln!(report, "\n--- {name} ---\n{}", String::from_utf8_lossy(&data))?,
@@ -118,6 +128,7 @@ pub fn scan(path: &Path) -> Result<String> {
             }
         }
     }
+    progress("Чтение и распаковка resdb", 0, 0);
     if let Ok(file) = zip.by_name("assets/res/resdb") {
         let data = read_limited(file, 64 * 1024 * 1024)?;
         writeln!(report, "\n=== RESDB ===\nHeader: {:02X?}", &data[..data.len().min(32)])?;
@@ -135,6 +146,7 @@ pub fn scan(path: &Path) -> Result<String> {
             Err(e) => writeln!(report, "CCZ not decoded: {e}")?,
         }
     }
+    progress("Формирование итогового отчёта", 0, 0);
     writeln!(report, "\n=== FULL INVENTORY ===")?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, size, _) in entries {
@@ -172,20 +184,25 @@ fn unique_named_folder(parent: &Path, prefix: &str) -> Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "No free output folder name").into())
 }
 
-pub fn extract(path: &Path, parent: &Path) -> Result<String> {
+pub fn extract(path: &Path, parent: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    progress("Открытие APK", 0, 0);
     let mut zip = archive(path)?;
     let folder = unique_folder(parent)?;
     let mut report = String::new();
     let mut count = 0;
-    for name in EXTRACT {
+    for (i, name) in EXTRACT.iter().enumerate() {
+        let operation = format!("Извлечение {}/{}: {name}", i + 1, EXTRACT.len());
+        progress(&operation, 0, 0);
         match zip.by_name(name) {
             Ok(mut input) => {
                 let filename = Path::new(name).file_name().ok_or_else(|| io::Error::other("Invalid filename"))?;
                 let output = folder.join(filename);
-                io::copy(&mut input, &mut File::create(&output)?)?;
+                let size = input.size();
+                progress::copy(&mut input, &mut File::create(&output)?, size, &operation, progress)?;
                 count += 1;
                 writeln!(report, "Extracted {name}")?;
                 if *name == "assets/res/resdb" {
+                    progress("Распаковка resdb", 0, 0);
                     match read_limited(File::open(&output)?, 64 * 1024 * 1024).and_then(|bytes| unpack_ccz(&bytes)) {
                         Ok(data) => {
                             fs::write(folder.join("resdb_unpacked.bin"), data)?;
@@ -199,16 +216,19 @@ pub fn extract(path: &Path, parent: &Path) -> Result<String> {
             Err(e) => return Err(e.into()),
         }
     }
+    progress("Сохранение отчёта извлечения", 0, 0);
     fs::write(folder.join("extraction_report.txt"), report)?;
     Ok(format!("Извлечено файлов: {count}. Папка: {}", folder.display()))
 }
 
-pub fn locate(path: &Path, parent: &Path) -> Result<String> {
+pub fn locate(path: &Path, parent: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    progress("Открытие APK", 0, 0);
     let mut zip = archive(path)?;
+    progress("Распаковка индекса ресурсов resdb", 0, 0);
     let data = read_limited(zip.by_name("assets/res/resdb")?, 64 * 1024 * 1024)?;
     let db = unpack_ccz(&data)?;
     let folder = unique_named_folder(parent, "hpma_localization")?;
-    let result = crate::nxpk::locate(&mut zip, &db, &folder)?;
+    let result = crate::nxpk::locate(&mut zip, &db, &folder, progress)?;
     Ok(format!("{} Папка: {}", result, folder.display()))
 }
 

@@ -2,9 +2,10 @@
 
 mod apk;
 mod nxpk;
+mod progress;
 
 use eframe::egui;
-use std::{path::PathBuf, sync::mpsc::{self, Receiver}, thread};
+use std::{path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, Mutex}, thread};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -23,6 +24,7 @@ struct App {
     status: String,
     task: Option<Receiver<Result<String, String>>>,
     extracting: bool,
+    progress: Arc<Mutex<progress::State>>,
 }
 
 impl App {
@@ -35,11 +37,21 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.task = Some(rx);
         let ctx = ctx.clone();
+        let state = Arc::clone(&self.progress);
+        if let Ok(mut current) = state.lock() {
+            *current = progress::State::default();
+        }
         thread::spawn(move || {
+            let mut report_progress = |operation: &str, done: u64, total: u64| {
+                if let Ok(mut current) = state.lock() {
+                    *current = progress::State { operation: operation.to_owned(), done, total };
+                }
+                ctx.request_repaint();
+            };
             let result = match output {
-                Some(folder) if locate => apk::locate(&path, &folder),
-                Some(folder) => apk::extract(&path, &folder),
-                None => apk::scan(&path),
+                Some(folder) if locate => apk::locate(&path, &folder, &mut report_progress),
+                Some(folder) => apk::extract(&path, &folder, &mut report_progress),
+                None => apk::scan(&path, &mut report_progress),
             };
             let _ = tx.send(result.map_err(|e| e.to_string()));
             ctx.request_repaint();
@@ -70,7 +82,7 @@ impl eframe::App for App {
         let busy = self.task.is_some();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("HPMA Translator");
-            ui.label("Исследование игровых ресурсов · 0.2.0");
+            ui.label(concat!("Исследование игровых ресурсов · ", env!("CARGO_PKG_VERSION")));
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Выбрать APK")).clicked() {
@@ -108,12 +120,25 @@ impl eframe::App for App {
             } else {
                 ui.label("Выбери оригинальный APK. Он останется неизменным.");
             }
-            ui.horizontal(|ui| {
+            ui.group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if busy {
+                        ui.spinner();
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                    ui.label(&self.status);
+                });
                 if busy {
-                    ui.spinner();
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    let state = self.progress.lock().map(|s| s.clone()).unwrap_or_default();
+                    ui.label(if state.operation.is_empty() { "Подготовка..." } else { &state.operation });
+                    if state.total > 0 {
+                        let fraction = (state.done as f64 / state.total as f64).clamp(0.0, 1.0) as f32;
+                        ui.add(egui::ProgressBar::new(fraction).desired_width(ui.available_width()).show_percentage());
+                    } else {
+                        ui.small("Выполняется операция без измеримого объёма");
+                    }
                 }
-                ui.label(&self.status);
             });
             ui.separator();
             if self.report.is_empty() {
