@@ -1,0 +1,126 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod apk;
+
+use eframe::egui;
+use std::{path::PathBuf, sync::mpsc::{self, Receiver}, thread};
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 640.0])
+            .with_min_inner_size([600.0, 400.0]),
+        ..Default::default()
+    };
+    eframe::run_native("HPMA Translator", options, Box::new(|_| Ok(Box::new(App::default()))))
+}
+
+#[derive(Default)]
+struct App {
+    apk: Option<PathBuf>,
+    report: String,
+    status: String,
+    task: Option<Receiver<Result<String, String>>>,
+    extracting: bool,
+}
+
+impl App {
+    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>) {
+        self.extracting = output.is_some();
+        self.status = if self.extracting { "Извлечение ресурсов..." } else { "Анализ APK..." }.into();
+        if !self.extracting {
+            self.report.clear();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.task = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = match output {
+                Some(folder) => apk::extract(&path, &folder),
+                None => apk::scan(&path),
+            };
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(rx) = &self.task {
+            let result = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Рабочий поток завершился неожиданно".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.task = None;
+                match result {
+                    Ok(value) if self.extracting => self.status = value,
+                    Ok(value) => {
+                        self.report = value;
+                        self.status = "Анализ завершён".into();
+                    }
+                    Err(error) => self.status = format!("Ошибка: {error}"),
+                }
+            }
+        }
+        let busy = self.task.is_some();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("HPMA Translator");
+            ui.label("Исследование игровых ресурсов · 0.1.0");
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new("Выбрать APK")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Android APK", &["apk"]).pick_file() {
+                        self.apk = Some(path.clone());
+                        self.start(ctx, path, None);
+                    }
+                }
+                if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Повторить анализ")).clicked() {
+                    if let Some(path) = self.apk.clone() {
+                        self.start(ctx, path, None);
+                    }
+                }
+                if ui.add_enabled(!busy && !self.report.is_empty(), egui::Button::new("Сохранить отчёт")).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_file_name("apk_report.txt").add_filter("Text", &["txt"]).save_file() {
+                        self.status = match std::fs::write(&path, &self.report) {
+                            Ok(()) => format!("Отчёт сохранён: {}", path.display()),
+                            Err(e) => format!("Ошибка: {e}"),
+                        };
+                    }
+                }
+                if ui.add_enabled(!busy && self.apk.is_some() && !self.report.is_empty(), egui::Button::new("Извлечь ресурсы")).clicked() {
+                    if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
+                        self.start(ctx, path, Some(folder));
+                    }
+                }
+            });
+            if let Some(path) = &self.apk {
+                ui.label(path.display().to_string());
+            } else {
+                ui.label("Выбери оригинальный APK. Он останется неизменным.");
+            }
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.spinner();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                ui.label(&self.status);
+            });
+            ui.separator();
+            if self.report.is_empty() {
+                ui.label("Здесь появятся структура APK, заголовки NPK, проверка шрифтов и список файлов.");
+            } else {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    let mut text = self.report.as_str();
+                    ui.add(egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(24)
+                        .code_editor());
+                });
+            }
+        });
+    }
+}

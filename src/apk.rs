@@ -1,0 +1,222 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+use zip::ZipArchive;
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const CONFIGS: &[&str] = &["assets/config.json", "assets/neox.xml", "assets/filelist.txt", "assets/res/resdb"];
+const EXTRACT: &[&str] = &["assets/config.json", "assets/neox.xml", "assets/filelist.txt", "assets/res/resdb", "assets/script.npk"];
+const RUSSIAN: &str = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя";
+
+fn archive(path: &Path) -> Result<ZipArchive<File>> {
+    Ok(ZipArchive::new(File::open(path)?)?)
+}
+
+fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Resource exceeds size limit").into());
+    }
+    Ok(data)
+}
+
+fn is_font(name: &str) -> bool {
+    name.starts_with("assets/") && matches!(extension(name).as_str(), "ttf" | "otf")
+}
+
+fn extension(name: &str) -> String {
+    Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("[none]").to_ascii_lowercase()
+}
+
+fn is_candidate(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.starts_with("assets/") && (
+        matches!(extension(name).as_str(), "npk" | "nxpk" | "json" | "xml" | "txt" | "dat" | "lua" | "py" | "pyc" | "ttf" | "otf")
+        || ["locale", "localiz", "language", "resdb", "script"].iter().any(|s| lower.contains(s))
+    ) || name == "lib/arm64-v8a/libclient.so"
+}
+
+pub fn scan(path: &Path) -> Result<String> {
+    let mut zip = archive(path)?;
+    let mut report = String::new();
+    let mut entries = Vec::new();
+    let mut types: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    let mut dirs: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    let mut total = 0u64;
+    writeln!(report, "HPMA APK REPORT\nAPK: {}\nAPK size: {} bytes", path.display(), fs::metadata(path)?.len())?;
+    for i in 0..zip.len() {
+        let file = zip.by_index(i)?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().to_owned();
+        let size = file.size();
+        total = total.saturating_add(size);
+        let entry = types.entry(extension(&name)).or_default();
+        entry.0 += 1;
+        entry.1 += size;
+        let parts: Vec<_> = name.split('/').collect();
+        for n in 1..parts.len().min(4) {
+            let entry = dirs.entry(parts[..n].join("/")).or_default();
+            entry.0 += 1;
+            entry.1 += size;
+        }
+        entries.push((name, size, i));
+    }
+    writeln!(report, "Files: {}\nUncompressed bytes: {total}\n\n=== EXTENSIONS ===", entries.len())?;
+    let mut types: Vec<_> = types.into_iter().collect();
+    types.sort_by_key(|(_, (_, size))| std::cmp::Reverse(*size));
+    for (name, (count, size)) in types {
+        writeln!(report, "{count}\t{size}\t{name}")?;
+    }
+    writeln!(report, "\n=== FOLDERS ===")?;
+    for (name, (count, size)) in dirs {
+        writeln!(report, "{count}\t{size}\t{name}/")?;
+    }
+    entries.sort_by_key(|(_, size, _)| std::cmp::Reverse(*size));
+    writeln!(report, "\n=== LARGEST FILES ===")?;
+    for (name, size, _) in entries.iter().take(80) {
+        writeln!(report, "{size}\t{name}")?;
+    }
+    writeln!(report, "\n=== CANDIDATES ===")?;
+    for (name, size, _) in entries.iter().filter(|(name, _, _)| is_candidate(name)) {
+        writeln!(report, "{size}\t{name}")?;
+    }
+    writeln!(report, "\n=== NPK HEADERS ===")?;
+    for (name, _, index) in entries.iter().filter(|(name, _, _)| matches!(extension(name).as_str(), "npk" | "nxpk")) {
+        let mut data = Vec::new();
+        match zip.by_index(*index).map_err(io::Error::other).and_then(|f| f.take(128).read_to_end(&mut data)) {
+            Ok(_) => writeln!(report, "{name}\t{}", data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "))?,
+            Err(e) => writeln!(report, "{name}\tERROR: {e}")?,
+        }
+    }
+    writeln!(report, "\n=== FONT CYRILLIC COVERAGE ===")?;
+    for (name, _, index) in entries.iter().filter(|(name, _, _)| is_font(name)) {
+        match zip.by_index(*index).map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) }).and_then(|file| read_limited(file, 64 * 1024 * 1024)) {
+            Ok(data) => match ttf_parser::Face::parse(&data, 0) {
+                Ok(face) => {
+                    let missing: String = RUSSIAN.chars().filter(|&c| face.glyph_index(c).is_none()).collect();
+                    writeln!(report, "{name}\t{}/66\tMissing: {missing}", 66 - missing.chars().count())?;
+                }
+                Err(e) => writeln!(report, "{name}\tFONT ERROR: {e:?}")?,
+            },
+            Err(e) => writeln!(report, "{name}\tERROR: {e}")?,
+        }
+    }
+    writeln!(report, "\n=== CONFIG FILES ===")?;
+    for name in CONFIGS.iter().filter(|&&name| name != "assets/res/resdb") {
+        if let Ok(file) = zip.by_name(name) {
+            match read_limited(file, 1024 * 1024) {
+                Ok(data) => writeln!(report, "\n--- {name} ---\n{}", String::from_utf8_lossy(&data))?,
+                Err(e) => writeln!(report, "{name}\tERROR: {e}")?,
+            }
+        }
+    }
+    if let Ok(file) = zip.by_name("assets/res/resdb") {
+        let data = read_limited(file, 64 * 1024 * 1024)?;
+        writeln!(report, "\n=== RESDB ===\nHeader: {:02X?}", &data[..data.len().min(32)])?;
+        match unpack_ccz(&data) {
+            Ok(unpacked) => {
+                writeln!(report, "CCZ decoded: {} bytes", unpacked.len())?;
+                for s in unpacked.split(|b| !(32..=126).contains(b)).filter(|s| s.len() >= 5) {
+                    let s = String::from_utf8_lossy(s);
+                    let lower = s.to_ascii_lowercase();
+                    if ["localiz", "locale", "language", "lang_", "translate"].iter().any(|x| lower.contains(x)) {
+                        writeln!(report, "{}", s.chars().take(500).collect::<String>())?;
+                    }
+                }
+            }
+            Err(e) => writeln!(report, "CCZ not decoded: {e}")?,
+        }
+    }
+    writeln!(report, "\n=== FULL INVENTORY ===")?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, size, _) in entries {
+        writeln!(report, "{size}\t{name}")?;
+    }
+    Ok(report)
+}
+
+fn unpack_ccz(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 16 || &data[..4] != b"CCZ!" || data[4..6] != [0, 0] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Not a standard zlib CCZ header").into());
+    }
+    let size = u32::from_be_bytes(data[12..16].try_into()?) as usize;
+    let unpacked = read_limited(flate2::read::ZlibDecoder::new(&data[16..]), 64 * 1024 * 1024)?;
+    if unpacked.len() != size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CCZ length mismatch").into());
+    }
+    Ok(unpacked)
+}
+
+fn unique_folder(parent: &Path) -> Result<PathBuf> {
+    for n in 0..10000 {
+        let name = if n == 0 { "hpma_probe".to_string() } else { format!("hpma_probe_{n}") };
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "No free output folder name").into())
+}
+
+pub fn extract(path: &Path, parent: &Path) -> Result<String> {
+    let mut zip = archive(path)?;
+    let folder = unique_folder(parent)?;
+    let mut report = String::new();
+    let mut count = 0;
+    for name in EXTRACT {
+        match zip.by_name(name) {
+            Ok(mut input) => {
+                let filename = Path::new(name).file_name().ok_or_else(|| io::Error::other("Invalid filename"))?;
+                let output = folder.join(filename);
+                io::copy(&mut input, &mut File::create(&output)?)?;
+                count += 1;
+                writeln!(report, "Extracted {name}")?;
+                if *name == "assets/res/resdb" {
+                    match read_limited(File::open(&output)?, 64 * 1024 * 1024).and_then(|bytes| unpack_ccz(&bytes)) {
+                        Ok(data) => {
+                            fs::write(folder.join("resdb_unpacked.bin"), data)?;
+                            writeln!(report, "Decoded resdb")?;
+                        }
+                        Err(e) => writeln!(report, "resdb not decoded: {e}")?,
+                    }
+                }
+            }
+            Err(zip::result::ZipError::FileNotFound) => writeln!(report, "Missing {name}")?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fs::write(folder.join("extraction_report.txt"), report)?;
+    Ok(format!("Извлечено файлов: {count}. Папка: {}", folder.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn russian_alphabet_has_66_letters() {
+        assert_eq!(RUSSIAN.chars().count(), 66);
+    }
+
+    #[test]
+    fn ccz_roundtrip() {
+        use std::io::Write;
+        let plain = b"language_en";
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain).unwrap();
+        let mut data = b"CCZ!\0\0\0\x02\0\0\0\0".to_vec();
+        data.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+        data.extend(encoder.finish().unwrap());
+        assert_eq!(unpack_ccz(&data).unwrap(), plain);
+        assert!(unpack_ccz(b"bad").is_err());
+    }
+}
