@@ -3,7 +3,7 @@ use std::{
     error::Error,
     fmt::Write as _,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, BufReader, BufWriter, Read},
     path::{Path, PathBuf},
 };
 use zip::ZipArchive;
@@ -14,8 +14,8 @@ const CONFIGS: &[&str] = &["assets/config.json", "assets/neox.xml", "assets/file
 const EXTRACT: &[&str] = &["assets/config.json", "assets/neox.xml", "assets/filelist.txt", "assets/res/resdb", "assets/script.npk"];
 const RUSSIAN: &str = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя";
 
-fn archive(path: &Path) -> Result<ZipArchive<File>> {
-    Ok(ZipArchive::new(File::open(path)?)?)
+fn archive(path: &Path) -> Result<ZipArchive<BufReader<File>>> {
+    Ok(ZipArchive::new(BufReader::with_capacity(1024 * 1024, File::open(path)?))?)
 }
 
 fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
@@ -263,30 +263,74 @@ pub fn patch(path: &Path, translations: &Path, parent: &Path, progress: &mut Rep
     let folder = unique_named_folder(parent, "hpma_patched")?;
     let mut temporary = tempfile::NamedTempFile::new_in(&folder)?;
     {
-        let mut writer = zip::ZipWriter::new(temporary.as_file_mut());
+        use std::{cell::{Cell, RefCell}, io::Write, time::{Duration, Instant}};
         let total = zip.len();
+        let npk_size = npk.metadata()?.len();
+        let mut bytes_total = npk_size;
         for i in 0..total {
-            let input = zip.by_index(i)?;
+            let input = zip.by_index_raw(i)?;
+            if !signature_entry(input.name()) && input.name() != "assets/res.npk" {
+                bytes_total = bytes_total.checked_add(input.compressed_size()).ok_or_else(|| io::Error::other("APK size overflow"))?;
+            }
+        }
+        let done = Cell::new(0u64);
+        let active = Cell::new(false);
+        let label = RefCell::new(String::new());
+        let last = Cell::new(Instant::now());
+        let report = RefCell::new(&mut *progress);
+        let emit = |current: u64| {
+            let message = format!("{} — {:.1}/{:.1} МиБ", label.borrow(), current as f64 / 1048576.0, bytes_total as f64 / 1048576.0);
+            (*report.borrow_mut())(&message, current, bytes_total);
+            last.set(Instant::now());
+        };
+        let source = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+        let tracked = progress::TrackedReader::new(source, |n| {
+            if active.get() {
+                done.set(done.get().saturating_add(n as u64));
+                if last.get().elapsed() >= Duration::from_millis(80) {
+                    emit(done.get());
+                }
+            }
+        });
+        let mut source = ZipArchive::new(tracked)?;
+        let mut writer = zip::ZipWriter::new(BufWriter::with_capacity(1024 * 1024, temporary.as_file_mut()));
+        for i in 0..total {
+            let input = source.by_index_raw(i)?;
             let name = input.name().to_owned();
-            progress(&format!("Упаковка APK {}/{}: {name}", i + 1, total), i as u64, total as u64);
             if signature_entry(&name) {
                 continue;
             }
+            *label.borrow_mut() = format!("Упаковка APK {}/{}: {name}", i + 1, total);
+            emit(done.get());
             if name == "assets/res.npk" {
                 let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).with_alignment(4);
                 writer.start_file(&name, options)?;
-                let size = npk.metadata()?.len();
-                progress::copy(&mut npk, &mut writer, size, "Запись нового res.npk в APK", progress)?;
+                let base = done.get();
+                progress::copy(&mut npk, &mut writer, npk_size, "Запись нового res.npk в APK", &mut |_, current, _| {
+                    emit(base + current);
+                })?;
+                done.set(base + npk_size);
             } else {
+                let expected = done.get() + input.compressed_size();
+                active.set(true);
                 writer.raw_copy_file(input)?;
+                active.set(false);
+                if done.get() != expected {
+                    return Err(io::Error::other("Raw ZIP copy size mismatch").into());
+                }
             }
         }
-        writer.finish()?;
+        if done.get() != bytes_total {
+            return Err(io::Error::other("APK copy total mismatch").into());
+        }
+        (*report.borrow_mut())("Запись центрального каталога APK", 0, 0);
+        writer.finish()?.flush()?;
     }
+    progress("Синхронизация APK с диском", 0, 0);
     temporary.as_file_mut().sync_all()?;
     progress("Повторная проверка всех английских таблиц в новом APK", 0, 0);
     {
-        let mut check = ZipArchive::new(temporary.reopen()?)?;
+        let mut check = ZipArchive::new(BufReader::with_capacity(1024 * 1024, temporary.reopen()?))?;
         let actual = crate::nxpk::read_english_tables(&mut check, &db, progress)?;
         let mut expected = tables;
         expected.extend(changed.clone());

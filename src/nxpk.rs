@@ -3,7 +3,7 @@ use std::{
     error::Error,
     fmt::Write as _,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use zip::ZipArchive;
@@ -38,17 +38,29 @@ fn index(mut input: impl Read, size: u64, label: &str, progress: &mut Reporter<'
     if &header[..4] != b"NXPK" {
         return Err(invalid("Not NXPK").into());
     }
-    let count = word(&header, 4) as u64;
-    let offset = word(&header, 20) as u64;
+    let (offset, bytes) = index_bounds(&header, size)?;
+    skip(&mut input, offset - 24, label, progress)?;
+    progress(&format!("{label} — чтение индекса"), 0, 0);
+    read_rows(input, header, offset, bytes)
+}
+
+fn index_bounds(header: &[u8; 24], size: u64) -> Result<(u64, u64)> {
+    if &header[..4] != b"NXPK" {
+        return Err(invalid("Not NXPK").into());
+    }
+    let count = word(header, 4) as u64;
+    let offset = word(header, 20) as u64;
     let bytes = count * 28;
     if count > 2_000_000 || offset < 24 || offset + bytes != size {
         return Err(invalid("Unsupported index layout (expected 28-byte records at EOF)").into());
     }
-    skip(&mut input, offset - 24, label, progress)?;
-    progress(&format!("{label} — чтение индекса"), 0, 0);
+    Ok((offset, bytes))
+}
+
+fn read_rows(mut input: impl Read, header: [u8; 24], offset: u64, bytes: u64) -> Result<([u8; 24], Vec<u8>, Vec<Entry>)> {
     let mut data = vec![0; bytes as usize];
     input.read_exact(&mut data)?;
-    let mut entries = Vec::with_capacity(count as usize);
+    let mut entries = Vec::with_capacity((bytes / 28) as usize);
     for row in data.chunks_exact(28) {
         let entry = Entry { id: word(row, 0), offset: word(row, 4), packed: word(row, 8), plain: word(row, 12), flags: word(row, 24) };
         if entry.offset < 24 || u64::from(entry.offset) + u64::from(entry.packed) > offset {
@@ -57,6 +69,27 @@ fn index(mut input: impl Read, size: u64, label: &str, progress: &mut Reporter<'
         entries.push(entry);
     }
     Ok((header, data, entries))
+}
+
+fn index_seek(mut input: impl Read + Seek, size: u64) -> Result<([u8; 24], Vec<u8>, Vec<Entry>)> {
+    let mut header = [0u8; 24];
+    input.read_exact(&mut header)?;
+    let (offset, bytes) = index_bounds(&header, size)?;
+    input.seek(SeekFrom::Start(offset))?;
+    read_rows(input, header, offset, bytes)
+}
+
+fn archive_index(zip: &mut ZipArchive<BufReader<File>>, name: &str, label: &str, progress: &mut Reporter<'_>) -> Result<([u8; 24], Vec<u8>, Vec<Entry>)> {
+    let (size, stored) = {
+        let file = zip.by_name(name)?;
+        (file.size(), file.compression() == zip::CompressionMethod::Stored && !file.encrypted() && file.compressed_size() == file.size())
+    };
+    if stored {
+        progress(&format!("{label} — прямое чтение индекса"), 0, 0);
+        index_seek(zip.by_name_seek(name)?, size)
+    } else {
+        index(zip.by_name(name)?, size, label, progress)
+    }
 }
 
 fn murmur(data: &[u8], seed: u32) -> u32 {
@@ -112,7 +145,7 @@ fn variants(path: &str) -> Vec<(String, String)> {
     ]
 }
 
-pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+pub fn locate(zip: &mut ZipArchive<BufReader<File>>, db: &[u8], folder: &Path, progress: &mut Reporter<'_>) -> Result<String> {
     progress("Поиск путей английских таблиц в resdb", 0, 0);
     let paths = english_paths(db);
     let mut report = String::new();
@@ -140,11 +173,7 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path, progress: &m
         let label = format!("Архив {}/{}: {name}", n + 1, names.len());
         progress(&label, 0, 0);
         writeln!(report, "\n=== {name} ===")?;
-        let result = {
-            let file = zip.by_name(name)?;
-            let size = file.size();
-            index(file, size, &label, progress)
-        };
+        let result = archive_index(zip, name, &label, progress);
         let (header, data, entries) = match result {
             Ok(value) => value,
             Err(e) => {
@@ -205,7 +234,7 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path, progress: &m
 }
 
 // Verified against HPMA global ally22154: backslash paths, Murmur3 seed 0x9747b28c.
-pub fn read_english_tables(zip: &mut ZipArchive<File>, db: &[u8], progress: &mut Reporter<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
+pub fn read_english_tables(zip: &mut ZipArchive<BufReader<File>>, db: &[u8], progress: &mut Reporter<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
     let paths = english_paths(db);
     if paths.is_empty() {
         return Err(invalid("No English localization paths in resdb").into());
@@ -218,18 +247,41 @@ pub fn read_english_tables(zip: &mut ZipArchive<File>, db: &[u8], progress: &mut
         }
     }
     let name = "assets/res.npk";
-    let (_, _, entries) = {
-        let input = zip.by_name(name)?;
-        let size = input.size();
-        index(input, size, "Чтение индекса res.npk", progress)?
-    };
+    let (_, _, entries) = archive_index(zip, name, "Чтение индекса res.npk", progress)?;
     let mut selected: Vec<_> = entries.into_iter().filter(|e| ids.contains_key(&e.id)).collect();
     selected.sort_by_key(|e| e.offset);
     let found: BTreeSet<_> = selected.iter().map(|e| e.id).collect();
     if selected.len() != ids.len() || found.len() != ids.len() {
         return Err(invalid("Missing or duplicated localization resources in res.npk").into());
     }
+    let stored = {
+        let input = zip.by_name(name)?;
+        input.compression() == zip::CompressionMethod::Stored && !input.encrypted() && input.compressed_size() == input.size()
+    };
+    if stored {
+        let mut input = zip.by_name_seek(name)?;
+        return read_selected(&selected, &ids, progress, |offset, _, length, label, progress| {
+            input.seek(SeekFrom::Start(offset))?;
+            let mut raw = Vec::with_capacity(length as usize);
+            progress::copy(&mut input, &mut raw, length, label, progress)?;
+            Ok(raw)
+        });
+    }
     let mut input = zip.by_name(name)?;
+    read_selected(&selected, &ids, progress, |offset, position, length, label, progress| {
+        skip(&mut input, offset - position, &format!("{label} — переход к данным"), progress)?;
+        let mut raw = Vec::with_capacity(length as usize);
+        progress::copy(&mut input, &mut raw, length, label, progress)?;
+        Ok(raw)
+    })
+}
+
+fn read_selected(
+    selected: &[Entry],
+    ids: &BTreeMap<u32, String>,
+    progress: &mut Reporter<'_>,
+    mut read: impl FnMut(u64, u64, u64, &str, &mut Reporter<'_>) -> Result<Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut position = 0u64;
     let mut tables = BTreeMap::new();
     for (i, entry) in selected.iter().enumerate() {
@@ -240,9 +292,7 @@ pub fn read_english_tables(zip: &mut ZipArchive<File>, db: &[u8], progress: &mut
         if offset < position || length > 64 * 1024 * 1024 || entry.flags != 0x00010000 || entry.packed != entry.plain {
             return Err(invalid("Unsupported localization NXPK entry").into());
         }
-        skip(&mut input, offset - position, &format!("{label} — переход к данным"), progress)?;
-        let mut raw = Vec::with_capacity(length as usize);
-        progress::copy(&mut input, &mut raw, length, &label, progress)?;
+        let raw = read(offset, position, length, &label, progress)?;
         position = offset + length;
         progress(&format!("{label} — декодирование"), 0, 0);
         let decoded = decode_dbx(raw)?;
@@ -288,17 +338,13 @@ fn align4(n: u64) -> u64 {
 }
 
 pub fn rebuild(
-    zip: &mut ZipArchive<File>,
+    zip: &mut ZipArchive<BufReader<File>>,
     changed: &BTreeMap<String, Vec<u8>>,
     output: &mut File,
     progress: &mut Reporter<'_>,
 ) -> Result<()> {
-    use std::io::{Seek, SeekFrom};
-    let (mut header, mut rows, entries) = {
-        let input = zip.by_name("assets/res.npk")?;
-        let size = input.size();
-        index(input, size, "Чтение индекса res.npk для пересборки", progress)?
-    };
+    let (mut header, mut rows, entries) = archive_index(zip, "assets/res.npk", "Чтение индекса res.npk для пересборки", progress)?;
+    let mut output = BufWriter::with_capacity(1024 * 1024, output);
     let old_index = word(&header, 20) as u64;
     let mut replacements = BTreeMap::new();
     for (name, plain) in changed {
@@ -359,7 +405,7 @@ pub fn rebuild(
             output.write_all(&raw)?;
             new_position += u64::from(size);
         } else {
-            let copied = io::copy(&mut (&mut input).take(length), output)?;
+            let copied = io::copy(&mut (&mut input).take(length), &mut output)?;
             if copied != length {
                 return Err(invalid("Truncated original NXPK payload").into());
             }
@@ -382,10 +428,11 @@ pub fn rebuild(
     output.seek(SeekFrom::Start(0))?;
     output.write_all(&header)?;
     output.flush()?;
+    let output = output.into_inner()?;
     output.seek(SeekFrom::Start(0))?;
     progress("Проверка нового индекса NXPK", 0, 0);
     let size = output.metadata()?.len();
-    let (_, _, actual) = index(&mut *output, size, "Проверка res.npk", progress)?;
+    let (_, _, actual) = index_seek(&mut *output, size)?;
     if actual.len() != entries.len() {
         return Err(invalid("NXPK index count mismatch").into());
     }
@@ -442,6 +489,8 @@ mod tests {
         let (_, _, entries) = index(data.as_slice(), data.len() as u64, "test", &mut |_, _, _| {}).unwrap();
         assert_eq!(entries[0].id, 123);
         assert_eq!(entries[0].offset, 24);
+        let (_, _, seek_entries) = index_seek(io::Cursor::new(&data), data.len() as u64).unwrap();
+        assert_eq!(seek_entries[0].id, entries[0].id);
         assert!(index(data.as_slice(), 0, "test", &mut |_, _, _| {}).is_err());
     }
 

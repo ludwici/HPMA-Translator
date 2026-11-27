@@ -1,4 +1,4 @@
-use std::{io::{self, Read, Write}, time::{Duration, Instant}};
+use std::{io::{self, Read, Seek, SeekFrom, Write}, time::{Duration, Instant}};
 
 #[derive(Clone, Default)]
 pub struct State {
@@ -39,6 +39,31 @@ pub fn copy(
     Ok(())
 }
 
+pub struct TrackedReader<R, F> {
+    inner: R,
+    on_read: F,
+}
+
+impl<R, F> TrackedReader<R, F> {
+    pub fn new(inner: R, on_read: F) -> Self {
+        Self { inner, on_read }
+    }
+}
+
+impl<R: Read, F: FnMut(usize)> Read for TrackedReader<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        (self.on_read)(n);
+        Ok(n)
+    }
+}
+
+impl<R: Seek, F> Seek for TrackedReader<R, F> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +78,19 @@ mod tests {
         assert_eq!(events.first(), Some(&(0, 300_000)));
         assert_eq!(events.last(), Some(&(300_000, 300_000)));
         assert!(events.windows(2).all(|p| p[0].0 <= p[1].0));
+    }
+
+    #[test]
+    fn tracked_reader_counts_reads_not_seeks() {
+        let mut count = 0;
+        {
+            let mut reader = TrackedReader::new(io::Cursor::new(b"abcdef"), |n| count += n);
+            reader.seek(SeekFrom::Start(2)).unwrap();
+            let mut bytes = [0; 3];
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"cde");
+        }
+        assert_eq!(count, 3);
     }
 
     #[test]
