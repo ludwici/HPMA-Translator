@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::mpsc::{self, Receiver},
@@ -42,7 +42,7 @@ fn run(adb: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 fn remote(adb: &Path, serial: &str, script: &str) -> Result<Vec<u8>> {
-    run(adb, &["-s", serial, "exec-out", script])
+    run(adb, &["-s", serial, "shell", "-T", script])
 }
 
 fn app_dir() -> Result<PathBuf> {
@@ -181,7 +181,7 @@ fn parse_stat(line: &str, root: &str) -> Option<Entry> {
 
 fn known_ids() -> BTreeMap<u32, String> {
     let mut ids = BTreeMap::new();
-    for (group, shards) in [("language_name_text_os_en", 6), ("language_text_os_en", 8), ("language_text_old_os_en", 7)] {
+    for (group, shards) in [("language_name_text_os_en", 6), ("language_text_os_en", 8), ("language_text_old_os_en", 7), ("old_language_name_text_os_en", 4), ("old_language_text_os_en", 5)] {
         let stem = format!("dbx_new\\{group}");
         for name in std::iter::once(format!("{stem}.dbxhz")).chain((0..shards).map(|i| {
             if i == 0 { format!("{stem}.dbxz") } else { format!("{stem}_{i}.dbxz") }
@@ -203,11 +203,11 @@ fn range(adb: &Path, serial: &str, path: &str, offset: u64, length: u64, size: u
     let skip = offset / block;
     let prefix = offset % block;
     let blocks = (prefix + length).div_ceil(block);
-    let script = format!("dd if={} bs=4096 skip={skip} count={blocks} 2>/dev/null", quote(path));
+    let script = format!("dd if={} bs=4096 skip={skip} count={blocks} ", quote(path));
     let bytes = remote(adb, serial, &script)?;
     let end = (prefix + length) as usize;
     if bytes.len() < end || bytes.len() as u64 > blocks * block {
-        return Err(err("Remote read returned unexpected size").into());
+        return Err(err(format!("Remote read returned {} bytes, expected at least {end}, at offset {offset}", bytes.len())).into());
     }
     Ok(bytes[prefix as usize..end].to_vec())
 }
@@ -265,6 +265,106 @@ fn scan(adb: &Path, serial: &str, package: &str, notify: &impl Fn(String)) -> Re
     }
     report.notes.push("Only accessible external package directories were scanned. Private /data/data was not accessed.".into());
     Ok(report)
+}
+
+fn pull_file(adb: &Path, serial: &str, entry: &Entry, output: &Path) -> Result<()> {
+    if entry.size > MAX_TRANSFER {
+        return Err(err("Full file exceeds 128 MiB").into());
+    }
+    checked(command(adb).args(["-s", serial, "pull", &entry.path]).arg(output).output()?)?;
+    if output.metadata()?.len() != entry.size {
+        return Err(err("Pulled file size differs from scan; rescan resources").into());
+    }
+    Ok(())
+}
+
+fn inspect_local(file: &mut File, size: u64, ids: &BTreeMap<u32, String>) -> Result<(Vec<u8>, Vec<Hit>)> {
+    let mut header = [0; 24];
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"NXPK" {
+        return Err(err("Not a supported NXPK header").into());
+    }
+    let count = u64::from(word(&header, 4));
+    let offset = u64::from(word(&header, 20));
+    let length = count * 28;
+    if offset < 24 || length > MAX_INDEX || offset + length != size {
+        return Err(err("Unsupported NXPK index layout").into());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut data = vec![0; length as usize];
+    file.read_exact(&mut data)?;
+    let mut hits = Vec::new();
+    for row in data.chunks_exact(28) {
+        let id = word(row, 0);
+        let start = u64::from(word(row, 4));
+        let packed = u64::from(word(row, 8));
+        if start < 24 || start + packed > offset {
+            return Err(err("NXPK entry outside payload").into());
+        }
+        if let Some(name) = ids.get(&id) {
+            hits.push(Hit { id, name: name.clone(), offset: start, packed, plain: word(row, 12), flags: word(row, 24) });
+        }
+    }
+    let mut index = header.to_vec();
+    index.extend(data);
+    Ok((index, hits))
+}
+
+fn export_downloaded_tables(adb: &Path, serial: &str, scan: &Scan, parent: &Path, notify: &impl Fn(String)) -> Result<PathBuf> {
+    let stage = tempfile::Builder::new().prefix("hpma_downloaded_texts_").tempdir_in(parent)?;
+    let mut manifest = Vec::new();
+    let ids = known_ids();
+    let candidates: Vec<_> = scan.files.iter().filter(|e| e.path.ends_with("/Documents/res.npk") || e.path.ends_with("/Documents/res/resdb")).collect();
+    if candidates.is_empty() {
+        return Err(err("Downloaded Documents/res.npk and resdb not found").into());
+    }
+    for (i, entry) in candidates.iter().enumerate() {
+        if !scan.roots.iter().any(|r| within(&entry.path, r)) {
+            return Err(err("Path outside selected game").into());
+        }
+        notify(format!("Загрузка {}/{}: {:.1} МиБ — {}", i + 1, candidates.len(), entry.size as f64 / 1048576., entry.path));
+        let scratch = tempfile::tempdir_in(parent)?;
+        let local = scratch.path().join("resource.bin");
+        pull_file(adb, serial, entry, &local)?;
+        if entry.path.ends_with("/resdb") {
+            let name = format!("resdb_{i}.bin");
+            fs::copy(&local, stage.path().join(&name))?;
+            manifest.push(serde_json::json!({"remote": entry.path, "local": name, "size": entry.size}));
+            continue;
+        }
+        notify(format!("Чтение локального индекса: {}", entry.path));
+        let mut file = File::open(&local)?;
+        match inspect_local(&mut file, entry.size, &ids) {
+            Ok((index, hits)) => {
+                let index_name = format!("index_{i}.bin");
+                fs::write(stage.path().join(&index_name), index)?;
+                manifest.push(serde_json::json!({"remote": entry.path, "index": index_name, "hits": hits.len()}));
+                for (j, hit) in hits.iter().enumerate() {
+                    if hit.packed > MAX_TRANSFER {
+                        return Err(err("Candidate exceeds size limit").into());
+                    }
+                    notify(format!("Извлечение текста {}/{}: {}", j + 1, hits.len(), hit.name));
+                    file.seek(SeekFrom::Start(hit.offset))?;
+                    let mut bytes = vec![0; hit.packed as usize];
+                    file.read_exact(&mut bytes)?;
+                    let name = format!("{i}_{j}_{:08X}.bin", hit.id);
+                    fs::write(stage.path().join(&name), bytes)?;
+                    manifest.push(serde_json::json!({"remote": entry.path, "local": name, "nxpk": hit}));
+                }
+            }
+            Err(error) => {
+                file.seek(SeekFrom::Start(0))?;
+                let mut header = Vec::new();
+                (&mut file).take(256).read_to_end(&mut header)?;
+                let name = format!("header_{i}.bin");
+                fs::write(stage.path().join(&name), header)?;
+                manifest.push(serde_json::json!({"remote": entry.path, "header": name, "error": error.to_string()}));
+            }
+        }
+    }
+    fs::write(stage.path().join("extraction_manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    fs::write(stage.path().join("android_report.json"), serde_json::to_vec_pretty(scan)?)?;
+    Ok(stage.keep())
 }
 
 fn inspect_all(adb: &Path, serial: &str, mut scan: Scan, notify: &impl Fn(String)) -> Result<Scan> {
@@ -418,7 +518,7 @@ impl Panel {
                     }
                 }
             });
-            if let Some(adb) = &self.adb { ui.small(adb.display().to_string()); }
+            if let Some(adb) = &self.adb { ui.small(format!("ADB обнаружен: {}", adb.display())); }
             let before = self.serial.clone();
             egui::ComboBox::from_id_salt("phone-device").selected_text(if self.serial.is_empty() { "Выбери устройство" } else { &self.serial }).show_ui(ui, |ui| {
                 for d in &self.devices {
@@ -448,6 +548,12 @@ impl Panel {
                         let serial = self.serial.clone(); let package = self.package.clone();
                         let adb = adb.clone();
                         self.launch(ctx, "Сканирование...", move |notify| Ok(Event::Scan(scan(&adb, &serial, &package, &|s| notify(s))?)));
+                    }
+                    if ui.add_enabled(self.scan.is_some(), egui::Button::new("Извлечь загруженную локализацию")).on_hover_text("Копирует только Documents/res.npk и resdb во временную папку, извлекает совпадения и удаляет временные копии").clicked() {
+                        if let (Some(scan), Some(parent)) = (self.scan.clone(), rfd::FileDialog::new().pick_folder()) {
+                            let serial = self.serial.clone(); let adb = adb.clone();
+                            self.launch(ctx, "Извлечение загруженной локализации...", move |notify| Ok(Event::Export(export_downloaded_tables(&adb, &serial, &scan, &parent, &|s| notify(s))?)));
+                        }
                     }
                     if ui.add_enabled(self.scan.is_some(), egui::Button::new("Проверить индексы NPK")).clicked() {
                         if let Some(scan) = self.scan.clone() {
@@ -515,7 +621,28 @@ mod tests {
     }
 
     #[test]
+    fn local_index_extracts_known_table() {
+        let ids = known_ids();
+        let id = *ids.keys().next().unwrap();
+        let mut data = b"NXPK".to_vec();
+        for value in [1u32, 0, 0, 0, 28] {
+            data.extend(value.to_le_bytes());
+        }
+        data.extend(b"test");
+        for value in [id, 24, 4, 4, 0, 0, 0x10000] {
+            data.extend(value.to_le_bytes());
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let (index, hits) = inspect_local(&mut file, data.len() as u64, &ids).unwrap();
+        assert_eq!(index.len(), 52);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, 24);
+    }
+
+    #[test]
     fn expected_english_ids() {
-        assert_eq!(known_ids().len(), 24);
+        assert_eq!(known_ids().len(), 38);
     }
 }
