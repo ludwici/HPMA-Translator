@@ -267,9 +267,147 @@ fn decode_dbx(mut data: Vec<u8>) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+fn encode_dbx(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data)?;
+    let mut raw = enc.finish()?;
+    let plain_hash = murmur(&raw, 0x9747b28c);
+    for (i, byte) in raw.iter_mut().take(128).enumerate() {
+        *byte ^= 6u8.wrapping_add(i as u8);
+    }
+    let packed_hash = murmur(&raw, 0x9747b28c);
+    Ok((raw, packed_hash, plain_hash))
+}
+
+fn set_word(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn align4(n: u64) -> u64 {
+    (n + 3) & !3
+}
+
+pub fn rebuild(
+    zip: &mut ZipArchive<File>,
+    changed: &BTreeMap<String, Vec<u8>>,
+    output: &mut File,
+    progress: &mut Reporter<'_>,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let (mut header, mut rows, entries) = {
+        let input = zip.by_name("assets/res.npk")?;
+        let size = input.size();
+        index(input, size, "Чтение индекса res.npk для пересборки", progress)?
+    };
+    let old_index = word(&header, 20) as u64;
+    let mut replacements = BTreeMap::new();
+    for (name, plain) in changed {
+        let id = murmur(name.as_bytes(), 0x9747b28c);
+        if replacements.insert(id, plain).is_some() {
+            return Err(invalid("Replacement hash collision").into());
+        }
+    }
+    let mut order: Vec<_> = entries.iter().enumerate().collect();
+    order.sort_by_key(|(_, entry)| entry.offset);
+    let mut input = zip.by_name("assets/res.npk")?;
+    let mut source_header = [0u8; 24];
+    input.read_exact(&mut source_header)?;
+    output.write_all(&source_header)?;
+    let mut old_position = 24u64;
+    let mut new_position = 24u64;
+    for (i, (row_id, entry)) in order.iter().enumerate() {
+        let offset = u64::from(entry.offset);
+        let length = u64::from(entry.packed);
+        if offset != align4(old_position) {
+            return Err(invalid("Unsupported NXPK payload layout").into());
+        }
+        let old_padding = (offset - old_position) as usize;
+        let mut padding = [0u8; 3];
+        input.read_exact(&mut padding[..old_padding])?;
+        let aligned = align4(new_position);
+        let new_padding = (aligned - new_position) as usize;
+        if old_padding == new_padding {
+            output.write_all(&padding[..old_padding])?;
+        } else {
+            output.write_all(&[0u8; 3][..new_padding])?;
+        }
+        new_position = aligned;
+        let row = &mut rows[*row_id * 28..(*row_id + 1) * 28];
+        set_word(row, 4, u32::try_from(new_position)?);
+        if let Some(plain) = replacements.remove(&entry.id) {
+            if entry.flags != 0x00010000 || entry.packed != entry.plain || length > 64 * 1024 * 1024 {
+                return Err(invalid("Unsupported replacement NXPK record").into());
+            }
+            let mut original = vec![0u8; length as usize];
+            input.read_exact(&mut original)?;
+            let original_hash = murmur(&original, 0x9747b28c);
+            for (j, byte) in original.iter_mut().take(128).enumerate() {
+                *byte ^= 6u8.wrapping_add(j as u8);
+            }
+            if original_hash != word(row, 16) || murmur(&original, 0x9747b28c) != word(row, 20) {
+                return Err(invalid("Unrecognized original NXPK checksum").into());
+            }
+            let (raw, packed_hash, plain_hash) = encode_dbx(plain)?;
+            if decode_dbx(raw.clone())? != *plain {
+                return Err(invalid("NXPK resource round-trip mismatch").into());
+            }
+            let size = u32::try_from(raw.len())?;
+            set_word(row, 8, size);
+            set_word(row, 12, size);
+            set_word(row, 16, packed_hash);
+            set_word(row, 20, plain_hash);
+            output.write_all(&raw)?;
+            new_position += u64::from(size);
+        } else {
+            let copied = io::copy(&mut (&mut input).take(length), output)?;
+            if copied != length {
+                return Err(invalid("Truncated original NXPK payload").into());
+            }
+            new_position += length;
+        }
+        old_position = offset + length;
+        if i % 64 == 0 {
+            progress("Пересборка res.npk", old_position, old_index);
+        }
+    }
+    if !replacements.is_empty() || old_index != align4(old_position) {
+        return Err(invalid("Missing replacements or unexpected NXPK index offset").into());
+    }
+    let mut padding = [0u8; 3];
+    input.read_exact(&mut padding[..(old_index - old_position) as usize])?;
+    let new_index = align4(new_position);
+    output.write_all(&[0u8; 3][..(new_index - new_position) as usize])?;
+    output.write_all(&rows)?;
+    set_word(&mut header, 20, u32::try_from(new_index)?);
+    output.seek(SeekFrom::Start(0))?;
+    output.write_all(&header)?;
+    output.flush()?;
+    output.seek(SeekFrom::Start(0))?;
+    progress("Проверка нового индекса NXPK", 0, 0);
+    let size = output.metadata()?.len();
+    let (_, _, actual) = index(&mut *output, size, "Проверка res.npk", progress)?;
+    if actual.len() != entries.len() {
+        return Err(invalid("NXPK index count mismatch").into());
+    }
+    output.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_checksums_match_payload() {
+        let (raw, a, b) = encode_dbx(b"example").unwrap();
+        assert_eq!(murmur(&raw, 0x9747b28c), a);
+        let mut plain = raw.clone();
+        for (i, byte) in plain.iter_mut().take(128).enumerate() {
+            *byte ^= 6u8.wrapping_add(i as u8);
+        }
+        assert_eq!(murmur(&plain, 0x9747b28c), b);
+        assert_eq!(decode_dbx(raw).unwrap(), b"example");
+    }
 
     #[test]
     fn dbx_outer_layer_roundtrip() {

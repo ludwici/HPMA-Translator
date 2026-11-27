@@ -106,6 +106,143 @@ pub fn export(tables: &BTreeMap<String, Vec<u8>>, folder: &Path, progress: &mut 
     Ok(total)
 }
 
+fn encoded(value: &Value) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, value)?;
+    Ok(bytes)
+}
+
+fn format_tokens(s: &str) -> BTreeMap<String, usize> {
+    use std::sync::OnceLock;
+    static TOKENS: OnceLock<regex::Regex> = OnceLock::new();
+    let re = TOKENS.get_or_init(|| regex::Regex::new(r"(?s)<[^<>\r\n]+>|\{[^{}\r\n]+\}|%(?:\([^)]+\))?(?:\d+\$)?[-+#0-9.*]*[a-zA-Z%]|#[0-9a-fA-F]{6,8}\b|\\[nrt]").unwrap());
+    let mut out = BTreeMap::new();
+    for token in re.find_iter(s) {
+        *out.entry(token.as_str().to_owned()).or_default() += 1;
+    }
+    out
+}
+
+pub fn import(
+    tables: &BTreeMap<String, Vec<u8>>,
+    folder: &Path,
+    progress: &mut Reporter<'_>,
+) -> Result<(BTreeMap<String, Vec<u8>>, usize)> {
+    let mut changed = BTreeMap::new();
+    let mut total = 0;
+    for group in GROUPS {
+        let file = folder.join(format!("{group}.json"));
+        if !file.is_file() {
+            continue;
+        }
+        progress(&format!("Проверка JSON: {group}"), 0, 0);
+        if file.metadata()?.len() > 128 * 1024 * 1024 {
+            return Err(invalid("Translation JSON exceeds size limit").into());
+        }
+        let imported: BTreeMap<String, Json> = serde_json::from_reader(std::io::BufReader::new(File::open(file)?))?;
+        let original = decode_group(tables, group, progress)?;
+        let mut translations = BTreeMap::new();
+        for (key, entry) in imported {
+            let ru = entry.get("text_ru").and_then(Json::as_str).ok_or_else(|| invalid(format!("{group}/{key}: text_ru must be a string")))?;
+            let old = original.get(&key).ok_or_else(|| invalid(format!("{group}/{key}: unknown key")))?;
+            if entry.get("text_en") != old.get("text_en") || entry.get("metadata") != old.get("metadata") {
+                return Err(invalid(format!("{group}/{key}: original text or metadata changed")).into());
+            }
+            let en = old["text_en"].as_str().ok_or_else(|| invalid("Invalid original text"))?;
+            if ru.trim().is_empty() || ru == en {
+                continue;
+            }
+            if ru.len() > 1024 * 1024 || format_tokens(en) != format_tokens(ru) {
+                return Err(invalid(format!("{group}/{key}: formatting tokens differ or translation too large")).into());
+            }
+            translations.insert(key, ru.to_owned());
+        }
+        if translations.is_empty() {
+            continue;
+        }
+        let stem = format!("dbx_new\\{group}");
+        let header_name = format!("{stem}.dbxhz");
+        let mut header = msgpack(&tables[&header_name])?;
+        let entries = match &mut header {
+            Value::Map(entries) => entries,
+            _ => return Err(invalid("Invalid header").into()),
+        };
+        let mut shards = BTreeMap::<usize, Vec<(usize, usize, usize)>>::new();
+        for (i, (_, row)) in entries.iter().enumerate() {
+            let row = row.as_array().ok_or_else(|| invalid("Invalid index row"))?;
+            let shard_id = if row.len() == 3 { number(&row[2])? } else { 0 };
+            shards.entry(shard_id).or_default().push((number(&row[0])?, number(&row[1])?, i));
+        }
+        for (shard_id, mut records) in shards {
+            if !records.iter().any(|(_, _, i)| entries[*i].0.as_str().is_some_and(|key| translations.contains_key(key))) {
+                continue;
+            }
+            records.sort_by_key(|record| record.0);
+            let shard_name = if shard_id == 0 { format!("{stem}.dbxz") } else { format!("{stem}_{shard_id}.dbxz") };
+            let source = &tables[&shard_name];
+            let mut output = Vec::with_capacity(source.len());
+            let mut cursor = 0usize;
+            for (i, (offset, length, row_index)) in records.iter().copied().enumerate() {
+                if i % 128 == 0 {
+                    progress(&format!("Пересборка {group}, блок {shard_id}"), i as u64, records.len() as u64);
+                }
+                if offset != cursor {
+                    return Err(invalid("Non-contiguous DBX records").into());
+                }
+                let end = offset.checked_add(length).ok_or_else(|| invalid("DBX range overflow"))?;
+                let bytes = source.get(offset..end).ok_or_else(|| invalid("Invalid DBX range"))?;
+                let new_offset = output.len();
+                let (key, row) = &mut entries[row_index];
+                let key = key.as_str().ok_or_else(|| invalid("Invalid DBX key"))?;
+                if let Some(ru) = translations.get(key) {
+                    let size = u32::from_le_bytes(bytes[..4].try_into()?) as usize;
+                    let plain = lz4_flex::block::decompress(&bytes[4..], size)?;
+                    let mut value = msgpack(&plain)?;
+                    let fields = match &mut value {
+                        Value::Map(fields) => fields,
+                        _ => return Err(invalid("Invalid DBX record").into()),
+                    };
+                    let (_, field) = fields.iter_mut().find(|(key, _)| key.as_str() == Some("text_en")).ok_or_else(|| invalid("Missing text_en"))?;
+                    *field = Value::from(ru.as_str());
+                    output.extend(lz4_flex::block::compress_prepend_size(&encoded(&value)?));
+                } else {
+                    output.extend_from_slice(bytes);
+                }
+                let row = match row {
+                    Value::Array(row) => row,
+                    _ => return Err(invalid("Invalid index row").into()),
+                };
+                row[0] = Value::from(new_offset as u64);
+                row[1] = Value::from((output.len() - new_offset) as u64);
+                cursor = end;
+            }
+            if cursor != source.len() {
+                return Err(invalid("Unexpected trailing DBX shard data").into());
+            }
+            changed.insert(shard_name, output);
+        }
+        changed.insert(header_name, encoded(&header)?);
+        let mut check = tables.clone();
+        check.extend(changed.clone());
+        let decoded = decode_group(&check, group, progress)?;
+        if decoded.len() != original.len() {
+            return Err(invalid("Round-trip count mismatch").into());
+        }
+        for (key, old) in original {
+            let new = decoded.get(&key).ok_or_else(|| invalid("Round-trip missing key"))?;
+            let expected = translations.get(&key).map(String::as_str).or_else(|| old["text_en"].as_str());
+            if new["text_en"].as_str() != expected || new["metadata"] != old["metadata"] {
+                return Err(invalid(format!("Round-trip mismatch: {group}/{key}")).into());
+            }
+        }
+        total += translations.len();
+    }
+    if total == 0 {
+        return Err(invalid("Нет заполненных полей text_ru").into());
+    }
+    Ok((changed, total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +273,41 @@ mod tests {
         assert_eq!(result["key_a"]["text_en"], "Hello {0}");
         assert_eq!(result["key_b"]["metadata"]["is_translate"], "1");
         assert_eq!(result["key_b"]["text_ru"], "");
+    }
+
+    #[test]
+    fn validates_tokens() {
+        assert_eq!(format_tokens("<color=x>Hello {0}</color> %s"), format_tokens("<color=x>Привет {0}</color> %s"));
+        assert_ne!(format_tokens("Hello {0}"), format_tokens("Привет {1}"));
+    }
+
+    #[test]
+    fn imports_sparse_translation_and_preserves_other_record() {
+        let first = Value::Map(vec![(Value::from("text_en"), Value::from("Hello {0}"))]);
+        let second = Value::Map(vec![(Value::from("text_en"), Value::from("Untouched"))]);
+        let mut shard = lz4_flex::block::compress_prepend_size(&packed(&first));
+        let offset = shard.len();
+        let tail = lz4_flex::block::compress_prepend_size(&packed(&second));
+        shard.extend(&tail);
+        let header = Value::Map(vec![
+            (Value::from("key_a"), Value::Array(vec![Value::from(0u64), Value::from(offset as u64)])),
+            (Value::from("key_b"), Value::Array(vec![Value::from(offset as u64), Value::from(tail.len() as u64)])),
+        ]);
+        let stem = "dbx_new\\language_text_os_en";
+        let mut tables = BTreeMap::from([
+            (format!("{stem}.dbxhz"), packed(&header)),
+            (format!("{stem}.dbxz"), shard),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let input = json!({"key_a": {"text_en": "Hello {0}", "text_ru": "Привет {0}", "metadata": {}}});
+        std::fs::write(dir.path().join("language_text_os_en.json"), serde_json::to_vec(&input).unwrap()).unwrap();
+        let (modified, count) = import(&tables, dir.path(), &mut |_, _, _| {}).unwrap();
+        assert_eq!(count, 1);
+        tables.extend(modified);
+        let result = decode_group(&tables, "language_text_os_en", &mut |_, _, _| {}).unwrap();
+        assert_eq!(result["key_a"]["text_en"], "Привет {0}");
+        assert_eq!(result["key_b"]["text_en"], "Untouched");
+        assert!(tables[&format!("{stem}.dbxz")].ends_with(&tail));
     }
 
     #[test]

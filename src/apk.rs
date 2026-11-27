@@ -244,6 +244,68 @@ pub fn export_texts(path: &Path, parent: &Path, progress: &mut Reporter<'_>) -> 
     Ok(format!("Экспортировано записей: {count}. Папка: {}", folder.display()))
 }
 
+fn signature_entry(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let Some(base) = upper.strip_prefix("META-INF/") else { return false; };
+    !base.contains('/') && (base == "MANIFEST.MF" || base.ends_with(".SF") || base.ends_with(".RSA") || base.ends_with(".DSA") || base.ends_with(".EC") || base.starts_with("SIG-"))
+}
+
+pub fn patch(path: &Path, translations: &Path, parent: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    use zip::write::SimpleFileOptions;
+    progress("Открытие оригинального APK", 0, 0);
+    let mut zip = archive(path)?;
+    let data = read_limited(zip.by_name("assets/res/resdb")?, 64 * 1024 * 1024)?;
+    let db = unpack_ccz(&data)?;
+    let tables = crate::nxpk::read_english_tables(&mut zip, &db, progress)?;
+    let (changed, count) = crate::localization::import(&tables, translations, progress)?;
+    let mut npk = tempfile::tempfile_in(parent)?;
+    crate::nxpk::rebuild(&mut zip, &changed, &mut npk, progress)?;
+    let folder = unique_named_folder(parent, "hpma_patched")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&folder)?;
+    {
+        let mut writer = zip::ZipWriter::new(temporary.as_file_mut());
+        let total = zip.len();
+        for i in 0..total {
+            let input = zip.by_index(i)?;
+            let name = input.name().to_owned();
+            progress(&format!("Упаковка APK {}/{}: {name}", i + 1, total), i as u64, total as u64);
+            if signature_entry(&name) {
+                continue;
+            }
+            if name == "assets/res.npk" {
+                let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).with_alignment(4);
+                writer.start_file(&name, options)?;
+                let size = npk.metadata()?.len();
+                progress::copy(&mut npk, &mut writer, size, "Запись нового res.npk в APK", progress)?;
+            } else {
+                writer.raw_copy_file(input)?;
+            }
+        }
+        writer.finish()?;
+    }
+    temporary.as_file_mut().sync_all()?;
+    progress("Повторная проверка всех английских таблиц в новом APK", 0, 0);
+    {
+        let mut check = ZipArchive::new(temporary.reopen()?)?;
+        let actual = crate::nxpk::read_english_tables(&mut check, &db, progress)?;
+        let mut expected = tables;
+        expected.extend(changed.clone());
+        if actual != expected {
+            return Err(io::Error::other("APK round-trip mismatch").into());
+        }
+    }
+    let output = folder.join("HPMA-Translator-unsigned.apk");
+    temporary.persist_noclobber(&output)?;
+    fs::write(folder.join("patch_report.json"), serde_json::to_vec_pretty(&serde_json::json!({
+        "translated_records": count,
+        "changed_dbx_files": changed.len(),
+        "roundtrip_verified": true,
+        "apk_signed": false,
+        "requires_android_alignment_and_signing": true
+    }))?)?;
+    Ok(format!("Переведено записей: {count}. APK НЕ ПОДПИСАН. Папка: {}", folder.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

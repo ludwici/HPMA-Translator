@@ -19,7 +19,7 @@ fn main() -> eframe::Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation { Scan, Extract, Locate, Export }
+enum Operation { Scan, Extract, Locate, Export, Patch }
 
 #[derive(Default)]
 struct App {
@@ -32,13 +32,14 @@ struct App {
 }
 
 impl App {
-    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>, operation: Operation) {
+    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>, operation: Operation, translations: Option<PathBuf>) {
         self.extracting = output.is_some();
         self.status = match operation {
             Operation::Scan => "Анализ APK...",
             Operation::Extract => "Извлечение ресурсов...",
             Operation::Locate => "Поиск таблиц локализации...",
             Operation::Export => "Экспорт английских текстов...",
+            Operation::Patch => "Пересборка тестового APK...",
         }.into();
         if !self.extracting {
             self.report.clear();
@@ -58,6 +59,10 @@ impl App {
                 ctx.request_repaint();
             };
             let result = match output {
+                Some(folder) if operation == Operation::Patch => match translations {
+                    Some(translations) => apk::patch(&path, &translations, &folder, &mut report_progress),
+                    None => Err(std::io::Error::other("Translation folder not selected").into()),
+                },
                 Some(folder) if operation == Operation::Export => apk::export_texts(&path, &folder, &mut report_progress),
                 Some(folder) if operation == Operation::Locate => apk::locate(&path, &folder, &mut report_progress),
                 Some(folder) => apk::extract(&path, &folder, &mut report_progress),
@@ -98,12 +103,12 @@ impl eframe::App for App {
                 if ui.add_enabled(!busy, egui::Button::new("Выбрать APK")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Android APK", &["apk"]).pick_file() {
                         self.apk = Some(path.clone());
-                        self.start(ctx, path, None, Operation::Scan);
+                        self.start(ctx, path, None, Operation::Scan, None);
                     }
                 }
                 if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Повторить анализ")).clicked() {
                     if let Some(path) = self.apk.clone() {
-                        self.start(ctx, path, None, Operation::Scan);
+                        self.start(ctx, path, None, Operation::Scan, None);
                     }
                 }
                 if ui.add_enabled(!busy && !self.report.is_empty(), egui::Button::new("Сохранить отчёт")).clicked() {
@@ -116,17 +121,26 @@ impl eframe::App for App {
                 }
                 if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Экспорт текстов EN")).clicked() {
                     if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
-                        self.start(ctx, path, Some(folder), Operation::Export);
+                        self.start(ctx, path, Some(folder), Operation::Export, None);
+                    }
+                }
+                if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Собрать тестовый APK")).on_hover_text("Неподписанный APK; для установки потребуется стандартная подпись Android").clicked() {
+                    if let Some(path) = self.apk.clone() {
+                        if let Some(translations) = rfd::FileDialog::new().set_title("Папка JSON-переводов").pick_folder() {
+                            if let Some(folder) = rfd::FileDialog::new().set_title("Папка для нового APK").pick_folder() {
+                                self.start(ctx, path, Some(folder), Operation::Patch, Some(translations));
+                            }
+                        }
                     }
                 }
                 if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Поиск локализации")).clicked() {
                     if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
-                        self.start(ctx, path, Some(folder), Operation::Locate);
+                        self.start(ctx, path, Some(folder), Operation::Locate, None);
                     }
                 }
                 if ui.add_enabled(!busy && self.apk.is_some() && !self.report.is_empty(), egui::Button::new("Извлечь ресурсы")).clicked() {
                     if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
-                        self.start(ctx, path, Some(folder), Operation::Extract);
+                        self.start(ctx, path, Some(folder), Operation::Extract, None);
                     }
                 }
             });
