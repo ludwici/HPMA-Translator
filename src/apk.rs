@@ -156,8 +156,12 @@ fn unpack_ccz(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn unique_folder(parent: &Path) -> Result<PathBuf> {
+    unique_named_folder(parent, "hpma_probe")
+}
+
+fn unique_named_folder(parent: &Path, prefix: &str) -> Result<PathBuf> {
     for n in 0..10000 {
-        let name = if n == 0 { "hpma_probe".to_string() } else { format!("hpma_probe_{n}") };
+        let name = if n == 0 { prefix.to_string() } else { format!("{prefix}_{n}") };
         let path = parent.join(name);
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
@@ -197,6 +201,15 @@ pub fn extract(path: &Path, parent: &Path) -> Result<String> {
     }
     fs::write(folder.join("extraction_report.txt"), report)?;
     Ok(format!("Извлечено файлов: {count}. Папка: {}", folder.display()))
+}
+
+pub fn locate(path: &Path, parent: &Path) -> Result<String> {
+    let mut zip = archive(path)?;
+    let data = read_limited(zip.by_name("assets/res/resdb")?, 64 * 1024 * 1024)?;
+    let db = unpack_ccz(&data)?;
+    let folder = unique_named_folder(parent, "hpma_localization")?;
+    let result = crate::nxpk::locate(&mut zip, &db, &folder)?;
+    Ok(format!("{} Папка: {}", result, folder.display()))
 }
 
 #[cfg(test)]

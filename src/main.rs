@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apk;
+mod nxpk;
 
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc::{self, Receiver}, thread};
@@ -25,9 +26,9 @@ struct App {
 }
 
 impl App {
-    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>) {
+    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>, locate: bool) {
         self.extracting = output.is_some();
-        self.status = if self.extracting { "Извлечение ресурсов..." } else { "Анализ APK..." }.into();
+        self.status = if locate { "Поиск таблиц локализации..." } else if self.extracting { "Извлечение ресурсов..." } else { "Анализ APK..." }.into();
         if !self.extracting {
             self.report.clear();
         }
@@ -36,6 +37,7 @@ impl App {
         let ctx = ctx.clone();
         thread::spawn(move || {
             let result = match output {
+                Some(folder) if locate => apk::locate(&path, &folder),
                 Some(folder) => apk::extract(&path, &folder),
                 None => apk::scan(&path),
             };
@@ -68,18 +70,18 @@ impl eframe::App for App {
         let busy = self.task.is_some();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("HPMA Translator");
-            ui.label("Исследование игровых ресурсов · 0.1.0");
+            ui.label("Исследование игровых ресурсов · 0.2.0");
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Выбрать APK")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Android APK", &["apk"]).pick_file() {
                         self.apk = Some(path.clone());
-                        self.start(ctx, path, None);
+                        self.start(ctx, path, None, false);
                     }
                 }
                 if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Повторить анализ")).clicked() {
                     if let Some(path) = self.apk.clone() {
-                        self.start(ctx, path, None);
+                        self.start(ctx, path, None, false);
                     }
                 }
                 if ui.add_enabled(!busy && !self.report.is_empty(), egui::Button::new("Сохранить отчёт")).clicked() {
@@ -90,9 +92,14 @@ impl eframe::App for App {
                         };
                     }
                 }
+                if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Поиск локализации")).clicked() {
+                    if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
+                        self.start(ctx, path, Some(folder), true);
+                    }
+                }
                 if ui.add_enabled(!busy && self.apk.is_some() && !self.report.is_empty(), egui::Button::new("Извлечь ресурсы")).clicked() {
                     if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
-                        self.start(ctx, path, Some(folder));
+                        self.start(ctx, path, Some(folder), false);
                     }
                 }
             });

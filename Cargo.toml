@@ -1,6 +1,6 @@
 [package]
 name = "hpma-translator"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
@@ -14,6 +14,8 @@ rfd = { version = "0.15.3", default-features = false }
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 flate2 = "1.1"
 ttf-parser = "0.25"
+crc32fast = "1.4"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
 
 [profile.release]
 lto = "thin"
