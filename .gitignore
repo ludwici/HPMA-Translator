@@ -7,3 +7,7 @@
 *.exe
 apk_report.txt
 probe_report.txt
+
+/signing-identity.json
+*.pk8
+*.keystore

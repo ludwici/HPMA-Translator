@@ -329,25 +329,62 @@ pub fn patch(path: &Path, translations: &Path, parent: &Path, progress: &mut Rep
     progress("Синхронизация APK с диском", 0, 0);
     temporary.as_file_mut().sync_all()?;
     progress("Повторная проверка всех английских таблиц в новом APK", 0, 0);
+    let mut expected = tables;
+    expected.extend(changed.clone());
     {
         let mut check = ZipArchive::new(BufReader::with_capacity(1024 * 1024, temporary.reopen()?))?;
         let actual = crate::nxpk::read_english_tables(&mut check, &db, progress)?;
-        let mut expected = tables;
-        expected.extend(changed.clone());
         if actual != expected {
             return Err(io::Error::other("APK round-trip mismatch").into());
         }
     }
-    let output = folder.join("HPMA-Translator-unsigned.apk");
-    temporary.persist_noclobber(&output)?;
-    fs::write(folder.join("patch_report.json"), serde_json::to_vec_pretty(&serde_json::json!({
+    let unsigned = folder.join("HPMA-Translator-unsigned.apk");
+    temporary.persist_noclobber(&unsigned)?;
+    let report_path = folder.join("patch_report.json");
+    let mut report = serde_json::json!({
         "translated_records": count,
         "changed_dbx_files": changed.len(),
         "roundtrip_verified": true,
         "apk_signed": false,
         "requires_android_alignment_and_signing": true
-    }))?)?;
-    Ok(format!("Переведено записей: {count}. APK НЕ ПОДПИСАН. Папка: {}", folder.display()))
+    });
+    fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    drop(npk);
+    let output = folder.join("HPMA-Translator-signed.apk");
+    let signed = (|| -> Result<serde_json::Value> {
+        let signature = crate::signing::sign(&unsigned, &output, progress)?;
+        let mut check = archive(&output)?;
+        let actual = crate::nxpk::read_english_tables(&mut check, &db, progress)?;
+        if actual != expected {
+            return Err(io::Error::other("Signed APK resource round-trip mismatch").into());
+        }
+        Ok(signature)
+    })();
+    match signed {
+        Ok(signature) => {
+            report["apk_signed"] = serde_json::json!(true);
+            report["requires_android_alignment_and_signing"] = serde_json::json!(false);
+            report["signed_resources_verified"] = serde_json::json!(true);
+            report["signature"] = signature;
+            fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+            let _ = fs::remove_file(&unsigned);
+            Ok(format!("Переведено записей: {count}. APK подписан и проверен. Папка: {}", folder.display()))
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&output);
+            report["signing_error"] = serde_json::json!(error.to_string());
+            fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+            Err(io::Error::other(format!("Подписание не завершено: {error}. Неподписанный APK сохранён: {}", unsigned.display())).into())
+        }
+    }
+}
+
+pub fn sign_existing(path: &Path, parent: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    let folder = unique_named_folder(parent, "hpma_signed")?;
+    let output = folder.join("HPMA-Translator-signed.apk");
+    let report = crate::signing::sign(path, &output, progress)?;
+    fs::write(folder.join("signing_report.json"), serde_json::to_vec_pretty(&report)?)?;
+    Ok(format!("APK подписан и проверен. Папка: {}", folder.display()))
 }
 
 #[cfg(test)]

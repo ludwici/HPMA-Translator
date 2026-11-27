@@ -4,6 +4,7 @@ mod apk;
 mod nxpk;
 mod progress;
 mod localization;
+mod signing;
 
 use eframe::egui;
 use std::{path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, Mutex}, thread};
@@ -19,7 +20,7 @@ fn main() -> eframe::Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation { Scan, Extract, Locate, Export, Patch }
+enum Operation { Scan, Extract, Locate, Export, Patch, Sign }
 
 #[derive(Default)]
 struct App {
@@ -39,7 +40,8 @@ impl App {
             Operation::Extract => "Извлечение ресурсов...",
             Operation::Locate => "Поиск таблиц локализации...",
             Operation::Export => "Экспорт английских текстов...",
-            Operation::Patch => "Пересборка тестового APK...",
+            Operation::Patch => "Пересборка и подписание APK...",
+            Operation::Sign => "Выравнивание и подписание APK...",
         }.into();
         if !self.extracting {
             self.report.clear();
@@ -59,6 +61,7 @@ impl App {
                 ctx.request_repaint();
             };
             let result = match output {
+                Some(folder) if operation == Operation::Sign => apk::sign_existing(&path, &folder, &mut report_progress),
                 Some(folder) if operation == Operation::Patch => match translations {
                     Some(translations) => apk::patch(&path, &translations, &folder, &mut report_progress),
                     None => Err(std::io::Error::other("Translation folder not selected").into()),
@@ -124,12 +127,19 @@ impl eframe::App for App {
                         self.start(ctx, path, Some(folder), Operation::Export, None);
                     }
                 }
-                if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Собрать тестовый APK")).on_hover_text("Неподписанный APK; для установки потребуется стандартная подпись Android").clicked() {
+                if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Собрать тестовый APK")).on_hover_text("Пересборка, выравнивание и подпись локальным ключом").clicked() {
                     if let Some(path) = self.apk.clone() {
                         if let Some(translations) = rfd::FileDialog::new().set_title("Папка JSON-переводов").pick_folder() {
                             if let Some(folder) = rfd::FileDialog::new().set_title("Папка для нового APK").pick_folder() {
                                 self.start(ctx, path, Some(folder), Operation::Patch, Some(translations));
                             }
+                        }
+                    }
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Подписать готовый APK")).on_hover_text("Выбрать уже пересобранный APK; оригинал не изменяется").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Выберите готовый неподписанный APK").add_filter("Android APK", &["apk"]).pick_file() {
+                        if let Some(folder) = rfd::FileDialog::new().set_title("Папка подписанного APK").pick_folder() {
+                            self.start(ctx, path, Some(folder), Operation::Sign, None);
                         }
                     }
                 }

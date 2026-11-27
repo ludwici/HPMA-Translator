@@ -34,8 +34,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-msvc-static
+      - name: Prepare Android signing fixture
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_HOME
+          if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+          if (-not $sdk) { throw "Android SDK missing on CI runner" }
+          $build = Get-ChildItem "$sdk/build-tools" -Directory | Where-Object { Test-Path "$($_.FullName)/aapt2.exe" } | Sort-Object Name -Descending | Select-Object -First 1
+          $platform = Get-ChildItem "$sdk/platforms" -Directory | Where-Object { Test-Path "$($_.FullName)/android.jar" } | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $build -or -not $platform) { throw "Android build tools missing on CI runner" }
+          $manifest = '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.hpma.signingfixture"><uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34"/><application android:label="HPMA fixture"/></manifest>'
+          $manifest | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/HPMA-AndroidManifest.xml"
+          $fixture = "$env:RUNNER_TEMP/hpma-fixture.apk"
+          & "$($build.FullName)/aapt2.exe" link -o $fixture --manifest "$env:RUNNER_TEMP/HPMA-AndroidManifest.xml" -I "$($platform.FullName)/android.jar"
+          if ($LASTEXITCODE -ne 0) { throw "Fixture build failed" }
+          "HPMA_SIGN_TEST_APK=$fixture" >> $env:GITHUB_ENV
+          "HPMA_BUILD_TOOLS=$($build.FullName)" >> $env:GITHUB_ENV
       - name: Test
         run: cargo test --target x86_64-pc-windows-msvc
+      - name: Verify signing fixture with Android tools
+        shell: pwsh
+        run: |
+          $signed = "$env:RUNNER_TEMP/hpma-fixture-signed.apk"
+          & "$env:HPMA_BUILD_TOOLS/apksigner.bat" verify --verbose $signed
+          if ($LASTEXITCODE -ne 0) { throw "Android signature verification failed" }
+          & "$env:HPMA_BUILD_TOOLS/zipalign.exe" -c -P 16 4 $signed
+          if ($LASTEXITCODE -ne 0) { throw "Android alignment verification failed" }
       - name: Build executable
         run: cargo build --release --target x86_64-pc-windows-msvc
       - name: Upload EXE

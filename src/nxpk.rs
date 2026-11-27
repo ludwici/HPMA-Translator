@@ -428,7 +428,7 @@ pub fn rebuild(
     output.seek(SeekFrom::Start(0))?;
     output.write_all(&header)?;
     output.flush()?;
-    let output = output.into_inner()?;
+    let output = output.into_inner().map_err(|error| error.into_error())?;
     output.seek(SeekFrom::Start(0))?;
     progress("Проверка нового индекса NXPK", 0, 0);
     let size = output.metadata()?.len();
