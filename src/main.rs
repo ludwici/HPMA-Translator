@@ -3,6 +3,7 @@
 mod apk;
 mod nxpk;
 mod progress;
+mod localization;
 
 use eframe::egui;
 use std::{path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, Mutex}, thread};
@@ -17,6 +18,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native("HPMA Translator", options, Box::new(|_| Ok(Box::new(App::default()))))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation { Scan, Extract, Locate, Export }
+
 #[derive(Default)]
 struct App {
     apk: Option<PathBuf>,
@@ -28,9 +32,14 @@ struct App {
 }
 
 impl App {
-    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>, locate: bool) {
+    fn start(&mut self, ctx: &egui::Context, path: PathBuf, output: Option<PathBuf>, operation: Operation) {
         self.extracting = output.is_some();
-        self.status = if locate { "Поиск таблиц локализации..." } else if self.extracting { "Извлечение ресурсов..." } else { "Анализ APK..." }.into();
+        self.status = match operation {
+            Operation::Scan => "Анализ APK...",
+            Operation::Extract => "Извлечение ресурсов...",
+            Operation::Locate => "Поиск таблиц локализации...",
+            Operation::Export => "Экспорт английских текстов...",
+        }.into();
         if !self.extracting {
             self.report.clear();
         }
@@ -49,7 +58,8 @@ impl App {
                 ctx.request_repaint();
             };
             let result = match output {
-                Some(folder) if locate => apk::locate(&path, &folder, &mut report_progress),
+                Some(folder) if operation == Operation::Export => apk::export_texts(&path, &folder, &mut report_progress),
+                Some(folder) if operation == Operation::Locate => apk::locate(&path, &folder, &mut report_progress),
                 Some(folder) => apk::extract(&path, &folder, &mut report_progress),
                 None => apk::scan(&path, &mut report_progress),
             };
@@ -88,12 +98,12 @@ impl eframe::App for App {
                 if ui.add_enabled(!busy, egui::Button::new("Выбрать APK")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Android APK", &["apk"]).pick_file() {
                         self.apk = Some(path.clone());
-                        self.start(ctx, path, None, false);
+                        self.start(ctx, path, None, Operation::Scan);
                     }
                 }
                 if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Повторить анализ")).clicked() {
                     if let Some(path) = self.apk.clone() {
-                        self.start(ctx, path, None, false);
+                        self.start(ctx, path, None, Operation::Scan);
                     }
                 }
                 if ui.add_enabled(!busy && !self.report.is_empty(), egui::Button::new("Сохранить отчёт")).clicked() {
@@ -104,14 +114,19 @@ impl eframe::App for App {
                         };
                     }
                 }
+                if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Экспорт текстов EN")).clicked() {
+                    if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
+                        self.start(ctx, path, Some(folder), Operation::Export);
+                    }
+                }
                 if ui.add_enabled(!busy && self.apk.is_some(), egui::Button::new("Поиск локализации")).clicked() {
                     if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
-                        self.start(ctx, path, Some(folder), true);
+                        self.start(ctx, path, Some(folder), Operation::Locate);
                     }
                 }
                 if ui.add_enabled(!busy && self.apk.is_some() && !self.report.is_empty(), egui::Button::new("Извлечь ресурсы")).clicked() {
                     if let (Some(path), Some(folder)) = (self.apk.clone(), rfd::FileDialog::new().pick_folder()) {
-                        self.start(ctx, path, Some(folder), false);
+                        self.start(ctx, path, Some(folder), Operation::Extract);
                     }
                 }
             });

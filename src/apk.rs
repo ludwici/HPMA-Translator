@@ -232,6 +232,18 @@ pub fn locate(path: &Path, parent: &Path, progress: &mut Reporter<'_>) -> Result
     Ok(format!("{} Папка: {}", result, folder.display()))
 }
 
+pub fn export_texts(path: &Path, parent: &Path, progress: &mut Reporter<'_>) -> Result<String> {
+    progress("Открытие APK", 0, 0);
+    let mut zip = archive(path)?;
+    progress("Распаковка индекса ресурсов resdb", 0, 0);
+    let data = read_limited(zip.by_name("assets/res/resdb")?, 64 * 1024 * 1024)?;
+    let db = unpack_ccz(&data)?;
+    let tables = crate::nxpk::read_english_tables(&mut zip, &db, progress)?;
+    let folder = unique_named_folder(parent, "hpma_texts")?;
+    let count = crate::localization::export(&tables, &folder, progress)?;
+    Ok(format!("Экспортировано записей: {count}. Папка: {}", folder.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

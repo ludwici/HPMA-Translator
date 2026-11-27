@@ -204,9 +204,86 @@ pub fn locate(zip: &mut ZipArchive<File>, db: &[u8], folder: &Path, progress: &m
     Ok(format!("Архивов прочитано: {parsed}/{}. Кандидатов: {matches}.", names.len()))
 }
 
+// Verified against HPMA global ally22154: backslash paths, Murmur3 seed 0x9747b28c.
+pub fn read_english_tables(zip: &mut ZipArchive<File>, db: &[u8], progress: &mut Reporter<'_>) -> Result<BTreeMap<String, Vec<u8>>> {
+    let paths = english_paths(db);
+    if paths.is_empty() {
+        return Err(invalid("No English localization paths in resdb").into());
+    }
+    let mut ids = BTreeMap::new();
+    for path in paths {
+        let id = murmur(path.replace('/', "\\").as_bytes(), 0x9747b28c);
+        if ids.insert(id, path).is_some() {
+            return Err(invalid("Localization ID collision").into());
+        }
+    }
+    let name = "assets/res.npk";
+    let (_, _, entries) = {
+        let input = zip.by_name(name)?;
+        let size = input.size();
+        index(input, size, "Чтение индекса res.npk", progress)?
+    };
+    let mut selected: Vec<_> = entries.into_iter().filter(|e| ids.contains_key(&e.id)).collect();
+    selected.sort_by_key(|e| e.offset);
+    let found: BTreeSet<_> = selected.iter().map(|e| e.id).collect();
+    if selected.len() != ids.len() || found.len() != ids.len() {
+        return Err(invalid("Missing or duplicated localization resources in res.npk").into());
+    }
+    let mut input = zip.by_name(name)?;
+    let mut position = 0u64;
+    let mut tables = BTreeMap::new();
+    for (i, entry) in selected.iter().enumerate() {
+        let path = &ids[&entry.id];
+        let label = format!("Таблица {}/{}: {path}", i + 1, selected.len());
+        let offset = u64::from(entry.offset);
+        let length = u64::from(entry.packed);
+        if offset < position || length > 64 * 1024 * 1024 || entry.flags != 0x00010000 || entry.packed != entry.plain {
+            return Err(invalid("Unsupported localization NXPK entry").into());
+        }
+        skip(&mut input, offset - position, &format!("{label} — переход к данным"), progress)?;
+        let mut raw = Vec::with_capacity(length as usize);
+        progress::copy(&mut input, &mut raw, length, &label, progress)?;
+        position = offset + length;
+        progress(&format!("{label} — декодирование"), 0, 0);
+        let decoded = decode_dbx(raw)?;
+        tables.insert(path.replace('/', "\\").to_ascii_lowercase(), decoded);
+    }
+    Ok(tables)
+}
+
+// The first 128 bytes use the HPMA variant of the NXPK mode-1 transform.
+// These DBX resources contain a zlib stream after that transform.
+fn decode_dbx(mut data: Vec<u8>) -> Result<Vec<u8>> {
+    for (i, byte) in data.iter_mut().take(128).enumerate() {
+        *byte ^= 6u8.wrapping_add(i as u8);
+    }
+    let limit = 64 * 1024 * 1024u64;
+    let mut decoder = flate2::read::ZlibDecoder::new(data.as_slice());
+    let mut decoded = Vec::new();
+    (&mut decoder).take(limit + 1).read_to_end(&mut decoded)?;
+    if decoded.len() as u64 > limit || decoder.total_in() != data.len() as u64 {
+        return Err(invalid("Invalid or oversized DBX zlib stream").into());
+    }
+    Ok(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dbx_outer_layer_roundtrip() {
+        use std::io::Write;
+        let plain = b"synthetic localization table";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(plain).unwrap();
+        let mut raw = enc.finish().unwrap();
+        for (i, byte) in raw.iter_mut().take(128).enumerate() {
+            *byte ^= 6u8.wrapping_add(i as u8);
+        }
+        assert_eq!(decode_dbx(raw).unwrap(), plain);
+        assert!(decode_dbx(vec![1, 2, 3, 4]).is_err());
+    }
 
     #[test]
     fn murmur_known_vectors() {
