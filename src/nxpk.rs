@@ -92,7 +92,7 @@ fn archive_index(zip: &mut ZipArchive<BufReader<File>>, name: &str, label: &str,
     }
 }
 
-fn murmur(data: &[u8], seed: u32) -> u32 {
+pub(crate) fn murmur(data: &[u8], seed: u32) -> u32 {
     let mix = |k: u32| k.wrapping_mul(0xcc9e2d51).rotate_left(15).wrapping_mul(0x1b873593);
     let mut h = seed;
     let mut chunks = data.chunks_exact(4);

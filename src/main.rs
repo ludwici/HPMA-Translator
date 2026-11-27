@@ -5,6 +5,7 @@ mod nxpk;
 mod progress;
 mod localization;
 mod signing;
+mod phone;
 
 use eframe::egui;
 use std::{path::PathBuf, sync::{mpsc::{self, Receiver}, Arc, Mutex}, thread};
@@ -29,6 +30,8 @@ struct App {
     status: String,
     task: Option<Receiver<Result<String, String>>>,
     extracting: bool,
+    phone_tab: bool,
+    phone: phone::Panel,
     progress: Arc<Mutex<progress::State>>,
 }
 
@@ -101,7 +104,19 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("HPMA Translator");
             ui.label(concat!("Исследование игровых ресурсов · ", env!("CARGO_PKG_VERSION")));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.phone_tab, false, "APK");
+                ui.selectable_value(&mut self.phone_tab, true, "Android / ADB");
+            });
             ui.separator();
+            if self.phone_tab {
+                self.phone.ui(ctx, ui, busy);
+                return;
+            }
+            if self.phone.is_busy() {
+                ui.label("Операция Android выполняется в другой вкладке.");
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("Выбрать APK")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Android APK", &["apk"]).pick_file() {

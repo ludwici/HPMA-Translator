@@ -9,3 +9,6 @@ Select an APK anywhere on disk. The app inventories its ZIP entries without full
 
 ## Development
 Run `cargo test` and `cargo run --release` on Windows. CI targets x86_64-pc-windows-msvc. Build artifacts are retained for 7 days. Windows EXE builds are unsigned. APK signing uses the local identity only; no keys are embedded or uploaded.
+
+## Android resource research
+Use the Android / ADB tab. Enable USB debugging on the phone, connect it and approve its authorization prompt. The app uses an installed Android SDK ADB or can download Google's official Windows platform-tools on explicit request. Choose the device and game package, scan the app's external Android/data, Android/obb and Android/media directories, and optionally inspect NXPK indexes with bounded range reads. Only selected candidates are copied; known English NXPK entries can be extracted by range without transferring the entire archive. Scan reports record inaccessible directories and unsupported layouts. No root, run-as, writes to the phone, installs, or game integrity bypasses. Private app data can be inaccessible. Remote filenames are mapped to numbered local files in the export manifest. See https://developer.android.com/tools/releases/platform-tools for the SDK terms and downloads.
